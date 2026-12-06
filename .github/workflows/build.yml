@@ -18,7 +18,19 @@ jobs:
       - name: Install dependencies
         run: dnf install -y --setopt=install_weak_deps=False gcc make git openssl openssl-devel openssh-clients diffutils
 
-      - uses: actions/checkout@v5
+      # actions/checkout does not support SHA-256 repositories yet;
+      # plain git clone detects the object format automatically.
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth" clone -q --no-checkout --depth 1 \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" .
+          git -c http.extraheader="$auth" fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='%H %s'
 
       - name: Show versions
         run: |
