@@ -10,13 +10,25 @@ permissions:
 
 jobs:
   build:
+    name: build (${{ matrix.openssh }} OpenSSH)
     runs-on: ubuntu-latest
-    # ML-DSA requires OpenSSL >= 3.5, and the ssh-mldsa44-ed25519 key type
-    # requires OpenSSH 10.x: use Fedora, which ships both.
+    # ML-DSA requires OpenSSL >= 3.5, and the ML-DSA key types require
+    # OpenSSH 10.x: use Fedora, which ships both.
     container: fedora:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # release:     Fedora's OpenSSH package (mldsa44-ed25519)
+        # development: openssh-portable master (also mldsa87-p384)
+        openssh: [release, development]
     steps:
       - name: Install dependencies
-        run: dnf install -y --setopt=install_weak_deps=False gcc make git openssl openssl-devel openssh-clients diffutils
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc make git openssl openssl-devel openssh-clients diffutils
+          if [ "${{ matrix.openssh }}" = development ]; then
+            dnf install -y --setopt=install_weak_deps=False autoconf automake zlib-ng-compat-devel
+          fi
 
       # actions/checkout does not support SHA-256 repositories yet;
       # plain git clone detects the object format automatically.
@@ -32,43 +44,60 @@ jobs:
           git checkout -q --detach FETCH_HEAD
           git log -1 --format='%H %s'
 
+      - name: Build OpenSSH (development)
+        if: matrix.openssh == 'development'
+        run: |
+          git clone -q --depth 1 https://github.com/openssh/openssh-portable "$RUNNER_TEMP/openssh"
+          cd "$RUNNER_TEMP/openssh"
+          git log -1 --format='openssh-portable %h %cd %s'
+          autoreconf -i
+          ./configure -q
+          make -j"$(nproc)" ssh ssh-keygen
+          echo "$RUNNER_TEMP/openssh" >> "$GITHUB_PATH"
+
       - name: Show versions
         run: |
           gcc --version | head -1
           openssl version
+          which ssh-keygen
           ssh -V
+          ssh -Q key | grep -i mldsa || true
 
       - name: Build
         run: make CFLAGS="-O3 -march=native -Wall -Wextra -Werror"
 
-      - name: Missing -s must fail
+      - name: Invalid arguments must fail
         run: |
           if ./vanity; then echo "expected failure without -s"; exit 1; fi
+          if ./vanity -s ab -k nope; then echo "expected failure for unknown -k"; exit 1; fi
 
-      - name: Generate a key (case-insensitive)
-        run: LC_ALL=C ./vanity -s abc -t 2 -o "$RUNNER_TEMP/k1" -C ci
-
-      - name: Generate a key (case-sensitive)
-        run: LANG=ja_JP.UTF-8 ./vanity -c -s Ab -t 2 -o "$RUNNER_TEMP/k2"
-
-      - name: Verify keys
+      - name: Generate keys
         run: |
-          grep -qi abc "$RUNNER_TEMP/k1.pub"
-          grep -q  Ab  "$RUNNER_TEMP/k2.pub"
-          if ! ssh -Q key | grep -qx ssh-mldsa44-ed25519; then
-            echo "::warning::OpenSSH $(ssh -V 2>&1) lacks ssh-mldsa44-ed25519; skipping ssh-keygen checks"
-            exit 0
-          fi
-          for k in k1 k2; do
-            key="$RUNNER_TEMP/$k"
-            # public key derived from the private key must match the .pub file
-            diff <(ssh-keygen -y -f "$key" | cut -d' ' -f1,2) <(cut -d' ' -f1,2 "$key.pub")
-            # sign and verify
-            echo hello > "$RUNNER_TEMP/msg"
-            rm -f "$RUNNER_TEMP/msg.sig"
-            ssh-keygen -Y sign -f "$key" -n file "$RUNNER_TEMP/msg"
-            echo "ci $(cat "$key.pub")" > "$RUNNER_TEMP/allowed"
-            ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed" -I ci -n file \
-              -s "$RUNNER_TEMP/msg.sig" < "$RUNNER_TEMP/msg"
+          for kt in mldsa44-ed25519 mldsa87-p384; do
+            LC_ALL=C ./vanity -k "$kt" -s abc -t 2 -o "$RUNNER_TEMP/$kt-ci" -C ci
+            LANG=ja_JP.UTF-8 ./vanity -k "ssh-$kt" -c -s Ab -t 2 -o "$RUNNER_TEMP/$kt-cs"
+            grep -qi abc "$RUNNER_TEMP/$kt-ci.pub"
+            grep -q  Ab  "$RUNNER_TEMP/$kt-cs.pub"
           done
+
+      - name: Verify keys with ssh-keygen
         shell: bash
+        run: |
+          echo hello > "$RUNNER_TEMP/msg"
+          for kt in mldsa44-ed25519 mldsa87-p384; do
+            if ! ssh -Q key | grep -qx "ssh-$kt"; then
+              echo "::notice::$(ssh -V 2>&1) lacks ssh-$kt; skipping its ssh-keygen checks"
+              continue
+            fi
+            for v in ci cs; do
+              key="$RUNNER_TEMP/$kt-$v"
+              # public key derived from the private key must match the .pub file
+              diff <(ssh-keygen -y -f "$key" | cut -d' ' -f1,2) <(cut -d' ' -f1,2 "$key.pub")
+              # sign and verify
+              rm -f "$RUNNER_TEMP/msg.sig"
+              ssh-keygen -Y sign -f "$key" -n file "$RUNNER_TEMP/msg"
+              echo "ci $(cat "$key.pub")" > "$RUNNER_TEMP/allowed"
+              ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed" -I ci -n file \
+                -s "$RUNNER_TEMP/msg.sig" < "$RUNNER_TEMP/msg"
+            done
+          done
