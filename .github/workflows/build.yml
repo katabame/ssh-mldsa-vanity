@@ -59,7 +59,7 @@ jobs:
         run: |
           gcc --version | head -1
           openssl version
-          which ssh-keygen
+          command -v ssh-keygen
           ssh -V
           ssh -Q key | grep -i mldsa || true
 
