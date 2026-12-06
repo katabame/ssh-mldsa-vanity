@@ -1,0 +1,12 @@
+# Build outputs
+/vanity
+/build/
+
+# Third-party sources (fetched by `make`)
+/third_party/
+
+# Generated SSH keys — never commit private keys
+id_*
+*.pub
+*.pem
+*.key
