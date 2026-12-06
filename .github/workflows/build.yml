@@ -1,0 +1,62 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # ML-DSA requires OpenSSL >= 3.5, and the ssh-mldsa44-ed25519 key type
+    # requires OpenSSH 10.x: use Fedora, which ships both.
+    container: fedora:latest
+    steps:
+      - name: Install dependencies
+        run: dnf install -y --setopt=install_weak_deps=False gcc make git openssl openssl-devel openssh-clients diffutils
+
+      - uses: actions/checkout@v5
+
+      - name: Show versions
+        run: |
+          gcc --version | head -1
+          openssl version
+          ssh -V
+
+      - name: Build
+        run: make CFLAGS="-O3 -march=native -Wall -Wextra -Werror"
+
+      - name: Missing -s must fail
+        run: |
+          if ./vanity; then echo "expected failure without -s"; exit 1; fi
+
+      - name: Generate a key (case-insensitive)
+        run: LC_ALL=C ./vanity -s abc -t 2 -o "$RUNNER_TEMP/k1" -C ci
+
+      - name: Generate a key (case-sensitive)
+        run: LANG=ja_JP.UTF-8 ./vanity -c -s Ab -t 2 -o "$RUNNER_TEMP/k2"
+
+      - name: Verify keys
+        run: |
+          grep -qi abc "$RUNNER_TEMP/k1.pub"
+          grep -q  Ab  "$RUNNER_TEMP/k2.pub"
+          if ! ssh -Q key | grep -qx ssh-mldsa44-ed25519; then
+            echo "::warning::OpenSSH $(ssh -V 2>&1) lacks ssh-mldsa44-ed25519; skipping ssh-keygen checks"
+            exit 0
+          fi
+          for k in k1 k2; do
+            key="$RUNNER_TEMP/$k"
+            # public key derived from the private key must match the .pub file
+            diff <(ssh-keygen -y -f "$key" | cut -d' ' -f1,2) <(cut -d' ' -f1,2 "$key.pub")
+            # sign and verify
+            echo hello > "$RUNNER_TEMP/msg"
+            rm -f "$RUNNER_TEMP/msg.sig"
+            ssh-keygen -Y sign -f "$key" -n file "$RUNNER_TEMP/msg"
+            echo "ci $(cat "$key.pub")" > "$RUNNER_TEMP/allowed"
+            ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed" -I ci -n file \
+              -s "$RUNNER_TEMP/msg.sig" < "$RUNNER_TEMP/msg"
+          done
+        shell: bash
